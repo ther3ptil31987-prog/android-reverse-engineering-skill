@@ -6,23 +6,30 @@ usage() {
   cat <<EOF
 Usage: decompile.sh [OPTIONS] <file>
 
-Decompile an Android APK, XAPK, JAR, or AAR file.
+Decompile an Android APK, XAPK/APKS/APKM bundle, JAR, or AAR file.
 
 Arguments:
-  <file>            Path to the .apk, .xapk, .jar, or .aar file
+  <file>            Path to the .apk, .xapk, .apks, .apkm, .jar, or .aar file
 
 Options:
-  -o, --output DIR  Output directory (default: <filename>-decompiled)
-  --deobf           Enable deobfuscation of names
-  --no-res          Skip resource decoding (faster, code-only)
-  --engine ENGINE   Decompiler engine: jadx, fernflower, or both (default: jadx)
-  -h, --help        Show this help message
+  -o, --output DIR   Output directory (default: <filename>-decompiled)
+  -c, --class CLASS  Decompile only this class (requires --engine asc)
+  --deobf            Enable deobfuscation of names
+  --no-res           Skip resource decoding (faster, code-only)
+  --engine ENGINE    Decompiler engine: jadx, fernflower, asc, or both (default: jadx)
+  -h, --help         Show this help message
 
 Engines:
   jadx        Use jadx (default). Handles APK/JAR/AAR natively, decodes resources.
   fernflower  Use Fernflower/Vineflower. Better on complex Java, lambdas, generics.
               For APK files, requires dex2jar as intermediate step.
-  both        Run both decompilers side by side for comparison.
+              For AAR files, extracts classes.jar directly (no dex2jar needed).
+  asc         Single-class mode only: decompile one class with ASC (droidasc)
+              without unpacking the APK. Requires --class and an .apk input.
+              Writes <output>/sources/<package path>/<Class>.java. It does not
+              produce a full source tree: use jadx for that, and asc-query.sh
+              for on-demand queries (manifest, class list, cross-references).
+  both        Run both jadx and fernflower side by side for comparison.
               jadx output  → <output>/jadx/
               fernflower   → <output>/fernflower/
 
@@ -31,7 +38,10 @@ Environment:
 
 Examples:
   decompile.sh app-release.apk
+  decompile.sh --engine asc --class com.example.MainActivity app-release.apk
   decompile.sh app-bundle.xapk
+  decompile.sh app-bundle.apks
+  decompile.sh app-bundle.apkm
   decompile.sh --engine both --deobf app-release.apk
   decompile.sh --engine fernflower library.jar
 EOF
@@ -43,11 +53,13 @@ OUTPUT_DIR=""
 DEOBF=false
 NO_RES=false
 ENGINE="jadx"
+TARGET_CLASS=""
 INPUT_FILE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o|--output)   OUTPUT_DIR="$2"; shift 2 ;;
+    -c|--class)    TARGET_CLASS="$2"; shift 2 ;;
     --deobf)       DEOBF=true; shift ;;
     --no-res)      NO_RES=true; shift ;;
     --engine)      ENGINE="$2"; shift 2 ;;
@@ -71,20 +83,69 @@ fi
 ext="${INPUT_FILE##*.}"
 ext_lower=$(echo "$ext" | tr '[:upper:]' '[:lower:]')
 case "$ext_lower" in
-  apk|xapk|jar|aar) ;;
+  apk|xapk|apks|apkm|jar|aar) ;;
   *)
-    echo "Error: Unsupported file type '.$ext'. Expected .apk, .xapk, .jar, or .aar" >&2
+    echo "Error: Unsupported file type '.$ext'. Expected .apk, .xapk, .apks, .apkm, .jar, or .aar" >&2
     exit 1
     ;;
 esac
 
 case "$ENGINE" in
-  jadx|fernflower|both) ;;
+  jadx|fernflower|asc|both) ;;
   *)
-    echo "Error: Unknown engine '$ENGINE'. Use jadx, fernflower, or both." >&2
+    echo "Error: Unknown engine '$ENGINE'. Use jadx, fernflower, asc, or both." >&2
     exit 1
     ;;
 esac
+
+# --- Normalize and validate a class name for ASC single-class mode ---
+# Accepts dotted (com.example.Foo), slashed (com/example/Foo) or descriptor
+# (Lcom/example/Foo;) form and prints the slash form (com/example/Foo).
+# The name becomes a file path under sources/ and an argument to droidasc, and
+# it may be copied from APK-controlled data (class lists), so it is checked
+# against a whitelist: no empty or ".." segments, no absolute paths.
+asc_normalize_class() {
+  local name="$1"
+  # Strip the descriptor wrapper only when the name really is a descriptor:
+  # "Login" must stay "Login", "LLib/Foo;" must become "Lib/Foo".
+  if [[ "$name" == L*\; ]]; then
+    name="${name#L}"
+    name="${name%;}"
+  fi
+  name="${name//.//}"
+  local class_re='^[A-Za-z0-9_$-]+(/[A-Za-z0-9_$-]+)*$'
+  if [[ ! "$name" =~ $class_re ]]; then
+    return 1
+  fi
+  printf '%s\n' "$name"
+}
+
+if [[ "$ENGINE" == "asc" ]]; then
+  if [[ -z "$TARGET_CLASS" ]]; then
+    echo "Error: --engine asc only supports single-class mode: add --class <ClassName>." >&2
+    echo "       For a full decompile use --engine jadx (the default)." >&2
+    echo "       For on-demand queries (manifest, class list, cross-references) use asc-query.sh." >&2
+    exit 1
+  fi
+  if [[ "$ext_lower" != "apk" ]]; then
+    echo "Error: --engine asc works on .apk files only (got .$ext_lower)." >&2
+    exit 1
+  fi
+  if ! asc_normalize_class "$TARGET_CLASS" >/dev/null; then
+    echo "Error: Invalid class name '$TARGET_CLASS'." >&2
+    echo "       Use com.example.Foo, com/example/Foo or Lcom/example/Foo; (letters, digits, _ \$ - only)." >&2
+    exit 1
+  fi
+  if [[ "$DEOBF" == true ]]; then
+    echo "Warning: --deobf has no effect with --engine asc." >&2
+  fi
+  if [[ "$NO_RES" == true ]]; then
+    echo "Warning: --no-res has no effect with --engine asc (resources are never decoded)." >&2
+  fi
+elif [[ -n "$TARGET_CLASS" ]]; then
+  echo "Error: --class is only supported with --engine asc (engine is '$ENGINE')." >&2
+  exit 1
+fi
 
 BASENAME=$(basename "$INPUT_FILE" ".$ext_lower")
 INPUT_FILE_ABS=$(realpath "$INPUT_FILE")
@@ -93,36 +154,49 @@ if [[ -z "$OUTPUT_DIR" ]]; then
   OUTPUT_DIR="${BASENAME}-decompiled"
 fi
 
-# --- XAPK handling ---
-# XAPK is a ZIP containing one or more APKs, optional OBB files, and a manifest.json.
+# --- APK bundle handling ---
+# XAPK/APKS/APKM are ZIPs containing APKs and optional metadata or OBB files.
 # We extract it, find all APKs inside, and decompile each one.
 XAPK_EXTRACTED_DIR=""
 XAPK_APK_FILES=()
+IS_APK_BUNDLE=false
+case "$ext_lower" in
+  xapk|apks|apkm) IS_APK_BUNDLE=true ;;
+esac
 
-if [[ "$ext_lower" == "xapk" ]]; then
+if [[ "$IS_APK_BUNDLE" == true ]]; then
+  BUNDLE_FORMAT=$(echo "$ext_lower" | tr '[:lower:]' '[:upper:]')
   XAPK_EXTRACTED_DIR=$(mktemp -d "${TMPDIR:-/tmp}/xapk-extract-XXXXXX")
-  echo "=== Extracting XAPK archive ==="
+  # Remove the extracted copy on every exit path, including a failed unzip.
+  trap 'if [[ -n "$XAPK_EXTRACTED_DIR" ]]; then rm -rf "$XAPK_EXTRACTED_DIR"; fi' EXIT
+  echo "=== Extracting $BUNDLE_FORMAT archive ==="
   unzip -qo "$INPUT_FILE_ABS" -d "$XAPK_EXTRACTED_DIR"
 
+  # The archive is untrusted. unzip restores symbolic links stored in it, and
+  # a link named manifest.json, *.apk or *.obb would make the steps below read
+  # (and copy into the output) a file outside the archive. Drop every link.
+  find "$XAPK_EXTRACTED_DIR" -type l -exec rm -f {} +
+
   # Show manifest.json if present
-  if [[ -f "$XAPK_EXTRACTED_DIR/manifest.json" ]]; then
-    echo "XAPK manifest found:"
-    cat "$XAPK_EXTRACTED_DIR/manifest.json"
+  if [[ -f "$XAPK_EXTRACTED_DIR/manifest.json" && ! -L "$XAPK_EXTRACTED_DIR/manifest.json" ]]; then
+    echo "$BUNDLE_FORMAT manifest found:"
+    # Untrusted text: strip control characters (terminal escape sequences).
+    LC_ALL=C tr -d '\000-\010\013-\037\177' < "$XAPK_EXTRACTED_DIR/manifest.json"
     echo
   fi
 
   # Find all APK files inside
   while IFS= read -r -d '' apk_file; do
     XAPK_APK_FILES+=("$apk_file")
-  done < <(find "$XAPK_EXTRACTED_DIR" -name "*.apk" -print0 | sort -z)
+  done < <(find "$XAPK_EXTRACTED_DIR" -type f -name "*.apk" -print0 | sort -z)
 
   if [[ ${#XAPK_APK_FILES[@]} -eq 0 ]]; then
-    echo "Error: No APK files found inside XAPK archive." >&2
+    echo "Error: No APK files found inside $BUNDLE_FORMAT archive." >&2
     rm -rf "$XAPK_EXTRACTED_DIR"
     exit 1
   fi
 
-  echo "Found ${#XAPK_APK_FILES[@]} APK(s) inside XAPK:"
+  echo "Found ${#XAPK_APK_FILES[@]} APK(s) inside $BUNDLE_FORMAT:"
   for f in "${XAPK_APK_FILES[@]}"; do
     echo "  - $(basename "$f")"
   done
@@ -209,6 +283,7 @@ run_fernflower() {
   local out_dir="$1"
   local jar_to_decompile=""
   local converted_jar=""
+  local extracted_jar=""
   local intermediate_dir="$out_dir/intermediate"
   local ff_status=0
   local d2j_status=0
@@ -224,8 +299,18 @@ run_fernflower() {
 
   mkdir -p "$out_dir"
 
-  # For APK/AAR, we need dex2jar first to convert DEX→JAR
-  if [[ "$ext_lower" == "apk" || "$ext_lower" == "aar" ]]; then
+  # An AAR contains JVM bytecode in classes.jar; only APKs need DEX conversion.
+  if [[ "$ext_lower" == "aar" ]]; then
+    mkdir -p "$intermediate_dir"
+    extracted_jar="$intermediate_dir/classes.jar"
+    if ! unzip -p "$INPUT_FILE_ABS" classes.jar > "$extracted_jar"; then
+      rm -f "$extracted_jar"
+      rmdir "$intermediate_dir" 2>/dev/null || true
+      echo "Error: Could not extract classes.jar from AAR $INPUT_FILE_ABS; this engine requires its primary classes.jar." >&2
+      return 1
+    fi
+    jar_to_decompile="$extracted_jar"
+  elif [[ "$ext_lower" == "apk" ]]; then
     local d2j
     if ! d2j=$(find_dex2jar); then
       echo "Error: dex2jar is required to use Fernflower on .$ext_lower files." >&2
@@ -277,7 +362,7 @@ run_fernflower() {
     ff_status=$?
   fi
 
-  # Fernflower outputs a JAR containing .java files — extract it
+  # Fernflower/Vineflower can output a JAR containing Java or Kotlin sources.
   local result_jar="$out_dir/$(basename "$jar_to_decompile")"
   if [[ -f "$result_jar" ]]; then
     local sources_dir="$out_dir/sources"
@@ -291,7 +376,7 @@ run_fernflower() {
 
   local sources_dir="$out_dir/sources"
   mkdir -p "$sources_dir"
-  count=$(find "$sources_dir" -name "*.java" | wc -l)
+  count=$(find "$sources_dir" -type f \( -name "*.java" -o -name "*.kt" \) | wc -l)
 
   # Vineflower may write sources directly into the destination folder tree instead of a result jar.
   if [[ $count -eq 0 ]]; then
@@ -299,7 +384,7 @@ run_fernflower() {
     direct_count=$(find "$out_dir" \
       -path "$sources_dir" -prune -o \
       -path "$intermediate_dir" -prune -o \
-      -name "*.java" -type f -print | wc -l)
+      -type f \( -name "*.java" -o -name "*.kt" \) -print | wc -l)
     if [[ $direct_count -gt 0 ]]; then
       while IFS= read -r -d '' entry; do
         mv "$entry" "$sources_dir"/
@@ -307,31 +392,37 @@ run_fernflower() {
         ! -name "sources" \
         ! -name "intermediate" \
         -print0)
-      count=$(find "$sources_dir" -name "*.java" | wc -l)
+      count=$(find "$sources_dir" -type f \( -name "*.java" -o -name "*.kt" \) | wc -l)
     fi
   fi
 
-  # Clean up intermediate dex2jar output
+  # Clean up intermediate bytecode once usable sources are available.
   if [[ $count -gt 0 ]]; then
     echo "Fernflower output: $sources_dir/"
-    echo "Java files decompiled by Fernflower: $count"
+    echo "Java/Kotlin files decompiled by Fernflower: $count"
     if [[ -n "${converted_jar:-}" ]] && [[ -f "${converted_jar:-}" ]]; then
       rm -f "$converted_jar"
+    fi
+    if [[ -n "$extracted_jar" ]] && [[ -f "$extracted_jar" ]]; then
+      rm -f "$extracted_jar"
     fi
     if [[ -d "$intermediate_dir" ]]; then
       rmdir "$intermediate_dir" 2>/dev/null || true
     fi
     if [[ $ff_status -ne 0 ]]; then
-      echo "Warning: Fernflower/Vineflower exited with status $ff_status after writing $count Java files; treating this as partial success." >&2
+      echo "Warning: Fernflower/Vineflower exited with status $ff_status after writing $count Java/Kotlin files; treating this as partial success." >&2
       return 2
     fi
     return 0
   fi
 
+  if [[ -n "$extracted_jar" ]] && [[ -f "$extracted_jar" ]]; then
+    echo "Extracted AAR classes.jar kept at $extracted_jar for diagnosis." >&2
+  fi
   if [[ -n "${converted_jar:-}" ]] && [[ -f "${converted_jar:-}" ]]; then
-    echo "Error: Fernflower/Vineflower produced no Java output. Intermediate dex2jar artifact kept at $converted_jar" >&2
+    echo "Error: Fernflower/Vineflower produced no Java/Kotlin output. Intermediate dex2jar artifact kept at $converted_jar" >&2
   else
-    echo "Error: Fernflower/Vineflower produced no Java output." >&2
+    echo "Error: Fernflower/Vineflower produced no Java/Kotlin output." >&2
   fi
 
   if [[ $ff_status -ne 0 ]]; then
@@ -341,6 +432,63 @@ run_fernflower() {
     echo "Error: Fernflower/Vineflower exited with status $ff_status." >&2
   fi
   return 1
+}
+
+# --- Locate ASC ---
+# Only the installed `droidasc` console script is accepted. `python -m droidasc`
+# is deliberately not probed: with -m Python puts the current directory first
+# on sys.path, so a droidasc/ folder planted in the working directory (often
+# untrusted material in a reverse-engineering session) would be executed.
+find_asc() {
+  command -v droidasc 2>/dev/null
+}
+
+# --- ASC single-class decompilation ---
+run_asc() {
+  local out_dir="$1"
+  local asc_bin
+  if ! asc_bin=$(find_asc); then
+    echo "Error: ASC (droidasc) is not installed or not in PATH." >&2
+    echo "Run: install-dep.sh asc" >&2
+    return 1
+  fi
+
+  local class_path
+  if ! class_path=$(asc_normalize_class "$TARGET_CLASS"); then
+    echo "Error: Invalid class name '$TARGET_CLASS'." >&2
+    return 1
+  fi
+
+  local src_dir="$out_dir/sources"
+  local out_file="$src_dir/${class_path}.java"
+  local out_parent
+  out_parent=$(dirname "$out_file")
+  mkdir -p "$src_dir" "$out_parent"
+
+  # The whitelist already rules out traversal; this also covers a pre-existing
+  # output tree with symlinks pointing outside sources/.
+  local src_real parent_real
+  src_real=$(cd "$src_dir" && pwd -P)
+  parent_real=$(cd "$out_parent" && pwd -P)
+  if [[ "$parent_real" != "$src_real" && "$parent_real" != "$src_real"/* ]] || [[ -L "$out_file" ]]; then
+    echo "Error: Refusing to write outside $src_dir: $out_file" >&2
+    return 1
+  fi
+
+  echo "Running: droidasc getclass L${class_path}; on $INPUT_FILE_ABS"
+  # The class is always passed in descriptor form, so it can never be read as
+  # an option. droidasc also prints the source to stdout: keep only the file.
+  if ! "$asc_bin" getclass -o "$out_file" -- "$INPUT_FILE_ABS" "L${class_path};" >/dev/null; then
+    echo "Error: ASC failed to decompile class '$TARGET_CLASS'." >&2
+    return 1
+  fi
+  if [[ ! -s "$out_file" ]]; then
+    echo "Error: ASC produced no output for class '$TARGET_CLASS'." >&2
+    return 1
+  fi
+
+  echo "Class decompiled to: $out_file"
+  echo "Note: this is a single class, not a full source tree."
 }
 
 # --- Summary helper ---
@@ -353,7 +501,7 @@ print_structure() {
     echo "Top-level packages ($label):"
     while IFS= read -r pkg; do
       [[ -n "$pkg" ]] && packages+=("$pkg")
-    done < <(find "$src_dir" -mindepth 1 -maxdepth 3 -type d -printf '%P\n' | sort)
+    done < <(CDPATH='' cd -- "$src_dir" && find . -mindepth 1 -maxdepth 3 -type d | sed 's#^\./##' | sort)
 
     local limit=${#packages[@]}
     if (( limit > 20 )); then
@@ -421,6 +569,11 @@ decompile_single() {
         echo "Fernflower completed with warnings but produced usable output."
       fi
       ;;
+    asc)
+      if ! run_asc "$out_dir"; then
+        return 1
+      fi
+      ;;
     both)
       local jadx_status=0
       local ff_status=0
@@ -460,10 +613,10 @@ decompile_single() {
         jadx_count=$(find "$out_dir/jadx/sources" -name "*.java" | wc -l)
       fi
       if [[ -d "$out_dir/fernflower/sources" ]]; then
-        ff_count=$(find "$out_dir/fernflower/sources" -name "*.java" | wc -l)
+        ff_count=$(find "$out_dir/fernflower/sources" -type f \( -name "*.java" -o -name "*.kt" \) | wc -l)
       fi
       echo "jadx:        $jadx_count Java files"
-      echo "Fernflower:  $ff_count Java files"
+      echo "Fernflower:  $ff_count Java/Kotlin files"
 
       if [[ -d "$out_dir/jadx/sources" ]]; then
         local jadx_error_files
@@ -490,12 +643,12 @@ echo "=== Decompiling $INPUT_FILE (engine: $ENGINE) ==="
 echo "Output directory: $OUTPUT_DIR"
 echo
 
-if [[ "$ext_lower" == "xapk" ]]; then
-  # Decompile each APK found inside the XAPK
+if [[ "$IS_APK_BUNDLE" == true ]]; then
+  # Decompile each APK found inside the bundle.
   mkdir -p "$OUTPUT_DIR"
 
   # Copy XAPK manifest for reference
-  if [[ -f "$XAPK_EXTRACTED_DIR/manifest.json" ]]; then
+  if [[ -f "$XAPK_EXTRACTED_DIR/manifest.json" && ! -L "$XAPK_EXTRACTED_DIR/manifest.json" ]]; then
     cp "$XAPK_EXTRACTED_DIR/manifest.json" "$OUTPUT_DIR/xapk-manifest.json"
   fi
 
@@ -503,7 +656,7 @@ if [[ "$ext_lower" == "xapk" ]]; then
   obb_files=()
   while IFS= read -r -d '' obb; do
     obb_files+=("$obb")
-  done < <(find "$XAPK_EXTRACTED_DIR" -name "*.obb" -print0 2>/dev/null)
+  done < <(find "$XAPK_EXTRACTED_DIR" -type f -name "*.obb" -print0 2>/dev/null)
   if [[ ${#obb_files[@]} -gt 0 ]]; then
     echo "OBB files found (not decompiled, data-only):"
     for obb in "${obb_files[@]}"; do
@@ -512,18 +665,34 @@ if [[ "$ext_lower" == "xapk" ]]; then
     echo
   fi
 
+  skipped_splits=()
   for apk_file in "${XAPK_APK_FILES[@]}"; do
     apk_name=$(basename "$apk_file" .apk)
+    # Config splits (ABI / density / language) carry no DEX; jadx fails on
+    # them with "No classes for decompile!", which under `set -e` would abort
+    # the loop and skip every remaining APK.
+    # grep -c (not -q) reads all input, so unzip never hits SIGPIPE under pipefail.
+    dex_count=$(unzip -Z1 "$apk_file" 2>/dev/null | grep -cE '^classes[0-9]*\.dex$' || true)
+    if [[ "${dex_count:-0}" -eq 0 ]]; then
+      skipped_splits+=("$apk_name.apk")
+      continue
+    fi
     echo
     echo "======================================================"
     decompile_single "$apk_file" "$OUTPUT_DIR/$apk_name" "$apk_name.apk"
   done
 
+  if [[ ${#skipped_splits[@]} -gt 0 ]]; then
+    echo
+    echo "Skipped split APKs without DEX code (resource/ABI only — native .so files, if any, live here):"
+    for s in "${skipped_splits[@]}"; do echo "  - $s"; done
+  fi
+
   # Cleanup extracted XAPK
   rm -rf "$XAPK_EXTRACTED_DIR"
 
   echo
-  echo "=== XAPK decompilation complete ==="
+  echo "=== $BUNDLE_FORMAT decompilation complete ==="
   echo "Subdirectories in $OUTPUT_DIR/:"
   ls -1 "$OUTPUT_DIR/"
 else
